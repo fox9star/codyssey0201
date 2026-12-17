@@ -1,4 +1,7 @@
-"""Command-line interface, option normalization, and interactive prompts."""
+"""Command-line interface, option normalization, and interactive prompts.
+
+Entry target of __main__.py; delegates business work to service.py and rendering to formatter.py.
+"""
 
 from __future__ import annotations
 

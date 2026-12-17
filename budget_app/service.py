@@ -1,4 +1,7 @@
-"""Application service layer encapsulating business rules and streaming pipelines."""
+"""Application service layer orchestrating domain rules and streaming pipelines.
+
+Called by cli.py; delegates persistence to storage.py and validation to decorators/models.
+"""
 
 from __future__ import annotations
 
@@ -10,7 +13,12 @@ from pathlib import Path
 import tempfile
 from typing import Any, Iterator, Optional
 
-from budget_app.decorators import log_execution, measure_time
+from budget_app.decorators import (
+    log_execution,
+    measure_time,
+    validate_args,
+    validate_date_range,
+)
 from budget_app.exceptions import (
     ConflictError,
     NotFoundError,
@@ -23,15 +31,20 @@ from budget_app.models import (
     MonthlySummary,
     RecurringRule,
     Transaction,
+    normalize_optional_text,
     parse_rec_numeric_id,
     parse_tags,
+    validate_budget_amount,
     validate_category_name,
     validate_date,
     validate_day_of_month,
+    validate_limit_count,
     validate_month,
     validate_positive_amount,
-    validate_positive_int,
+    validate_rec_id,
+    validate_top_count,
     validate_transaction_type,
+    validate_tx_id,
 )
 from budget_app.storage import StorageManager
 
@@ -82,27 +95,33 @@ class BudgetService:
         """Ensure underlying storage directory and files exist."""
         return self.storage.ensure_initialized()
 
+    @validate_args(category_name=validate_category_name)
     def ensure_category_registered(self, category_name: str) -> str:
         """Validate a category name and verify it exists in registered categories."""
-        cleaned = validate_category_name(category_name)
         categories = self.storage.categories.list_names()
         if not categories:
             raise ConflictError(
                 "등록된 카테고리가 없습니다.",
                 hint="'python -m budget_app category add' 명령으로 카테고리를 먼저 추가하세요.",
             )
-        if cleaned not in categories:
+        if category_name not in categories:
             raise ValidationError(
-                f"등록되지 않은 카테고리입니다: {cleaned}",
+                f"등록되지 않은 카테고리입니다: {category_name}",
                 hint=(
                     f"사용 가능한 카테고리: {', '.join(categories)} "
                     "(새로 등록하려면 'python -m budget_app category add' 실행)"
                 ),
             )
-        return cleaned
+        return category_name
 
     @log_execution
     @measure_time
+    @validate_args(
+        date=validate_date,
+        tx_type=validate_transaction_type,
+        amount=validate_positive_amount,
+        memo=normalize_optional_text,
+    )
     def add_transaction(
         self,
         *,
@@ -130,14 +149,24 @@ class BudgetService:
 
     @log_execution
     @measure_time
+    @validate_args(limit=validate_limit_count)
     def list_transactions(self, limit: int = 20) -> list[Transaction]:
         """Return newest transactions up to `limit` using bounded streaming memory."""
-        validated_limit = validate_positive_int(limit, label="조회 건수(limit)")
         stream = self.storage.transactions.iter_all()
-        return heapq.nlargest(validated_limit, stream, key=lambda tx: tx.sort_key)
+        return heapq.nlargest(limit, stream, key=lambda tx: tx.sort_key)
 
     @log_execution
     @measure_time
+    @validate_args(
+        date_from=validate_date,
+        date_to=validate_date,
+        category=validate_category_name,
+        tx_type=validate_transaction_type,
+        query=normalize_optional_text,
+        tag=normalize_optional_text,
+        limit=validate_limit_count,
+    )
+    @validate_date_range("date_from", "date_to")
     def search_transactions(
         self,
         *,
@@ -150,35 +179,29 @@ class BudgetService:
         limit: Optional[int] = None,
     ) -> list[Transaction]:
         """Stream and filter transactions, returning matches in newest-first order."""
-        valid_from = validate_date(date_from) if date_from is not None else None
-        valid_to = validate_date(date_to) if date_to is not None else None
-        if valid_from is not None and valid_to is not None and valid_from > valid_to:
-            raise ValidationError(
-                f"검색 시작일({valid_from})이 종료일({valid_to})보다 늦을 수 없습니다.",
-                hint="--from 날짜를 --to 날짜 이전 또는 같은 날짜로 지정하세요.",
-            )
-
-        valid_category = validate_category_name(category) if category is not None else None
-        valid_type = validate_transaction_type(tx_type) if tx_type is not None else None
-        valid_query = query.strip() if query is not None else None
-        valid_tag = tag.strip() if tag is not None else None
-        valid_limit = validate_positive_int(limit, label="조회 건수(limit)") if limit is not None else None
-
         filtered = filter_transactions(
             self.storage.transactions.iter_all(),
-            date_from=valid_from,
-            date_to=valid_to,
-            category=valid_category,
-            tx_type=valid_type,
-            query=valid_query,
-            tag=valid_tag,
+            date_from=date_from,
+            date_to=date_to,
+            category=category,
+            tx_type=tx_type,
+            query=query,
+            tag=tag,
         )
-        if valid_limit is not None:
-            return heapq.nlargest(valid_limit, filtered, key=lambda tx: tx.sort_key)
+        if limit is not None:
+            return heapq.nlargest(limit, filtered, key=lambda tx: tx.sort_key)
         return sorted(filtered, key=lambda tx: tx.sort_key, reverse=True)
 
     @log_execution
     @measure_time
+    @validate_args(
+        tx_id=validate_tx_id,
+        date=validate_date,
+        tx_type=validate_transaction_type,
+        amount=validate_positive_amount,
+        memo=normalize_optional_text,
+        tags=parse_tags,
+    )
     def update_transaction(
         self,
         tx_id: str,
@@ -188,61 +211,42 @@ class BudgetService:
         category: Optional[str] = None,
         amount: Any = None,
         memo: Optional[str] = None,
-        tags: Optional[str] = None,
+        tags: Any = None,
     ) -> Transaction:
         """Update specified fields of an existing transaction atomically."""
-        cleaned_id = tx_id.strip()
-        if not cleaned_id:
-            raise ValidationError(
-                "수정할 거래 ID를 입력해야 합니다.",
-                hint="예: python -m budget_app update --id TX-000001 --amount 12000",
-            )
-
         if all(value is None for value in (date, tx_type, category, amount, memo, tags)):
             raise ValidationError(
                 "수정할 항목이 지정되지 않았습니다.",
                 hint="--date, --type, --category, --amount, --memo, --tags 중 하나 이상을 지정하세요.",
             )
 
-        new_date = validate_date(date) if date is not None else None
-        new_type = validate_transaction_type(tx_type) if tx_type is not None else None
         new_category = self.ensure_category_registered(category) if category is not None else None
-        new_amount = validate_positive_amount(amount) if amount is not None else None
-        new_memo = memo.strip() if memo is not None else None
-        new_tags = parse_tags(tags) if tags is not None else None
 
         def apply_update(tx: Transaction) -> Transaction:
             return Transaction(
                 id=tx.id,
-                type=new_type if new_type is not None else tx.type,
-                date=new_date if new_date is not None else tx.date,
-                amount=new_amount if new_amount is not None else tx.amount,
+                type=tx_type if tx_type is not None else tx.type,
+                date=date if date is not None else tx.date,
+                amount=amount if amount is not None else tx.amount,
                 category=new_category if new_category is not None else tx.category,
-                memo=new_memo if new_memo is not None else tx.memo,
-                tags=new_tags if new_tags is not None else list(tx.tags),
+                memo=memo if memo is not None else tx.memo,
+                tags=tags if tags is not None else list(tx.tags),
             )
 
-        return self.storage.transactions.update(cleaned_id, apply_update)
+        return self.storage.transactions.update(tx_id, apply_update)
 
     @log_execution
     @measure_time
+    @validate_args(tx_id=validate_tx_id)
     def delete_transaction(self, tx_id: str) -> Transaction:
         """Delete a transaction by ID atomically."""
-        cleaned_id = tx_id.strip()
-        if not cleaned_id:
-            raise ValidationError(
-                "삭제할 거래 ID를 입력해야 합니다.",
-                hint="예: python -m budget_app delete --id TX-000001",
-            )
-        return self.storage.transactions.delete(cleaned_id)
+        return self.storage.transactions.delete(tx_id)
 
     @log_execution
     @measure_time
+    @validate_args(month=validate_month, top=validate_top_count)
     def summarize_month(self, month: str, top: int = 5) -> MonthlySummary:
         """Aggregate monthly totals, top expense categories, and budget status via streaming."""
-        valid_month = validate_month(month)
-        valid_top = validate_positive_int(top, label="TOP 건수(top)")
-
         total_income = 0
         total_expense = 0
         record_count = 0
@@ -250,7 +254,7 @@ class BudgetService:
 
         monthly_stream = filter_transactions(
             self.storage.transactions.iter_all(),
-            month=valid_month,
+            month=month,
         )
         for tx in monthly_stream:
             record_count += 1
@@ -265,9 +269,9 @@ class BudgetService:
         top_categories = sorted(
             expense_by_category.items(),
             key=lambda item: (-item[1], item[0]),
-        )[:valid_top]
+        )[:top]
 
-        budget = self.storage.budgets.get_by_month(valid_month)
+        budget = self.storage.budgets.get_by_month(month)
         budget_amount: Optional[int] = None
         budget_usage_pct: Optional[float] = None
         is_over_budget = False
@@ -280,7 +284,7 @@ class BudgetService:
             over_amount = max(0, total_expense - budget.amount)
 
         return MonthlySummary(
-            month=valid_month,
+            month=month,
             total_income=total_income,
             total_expense=total_expense,
             balance=total_income - total_expense,
@@ -293,6 +297,7 @@ class BudgetService:
         )
 
     @log_execution
+    @validate_args(month=validate_month, amount=validate_budget_amount)
     def set_budget(self, month: str, amount: Any) -> Budget:
         """Create or update a monthly budget."""
         budget = Budget(month=month, amount=amount)
@@ -300,10 +305,10 @@ class BudgetService:
         return budget
 
     @log_execution
+    @validate_args(month=validate_month)
     def get_budget(self, month: str) -> Optional[Budget]:
         """Retrieve a monthly budget if configured."""
-        valid_month = validate_month(month)
-        return self.storage.budgets.get_by_month(valid_month)
+        return self.storage.budgets.get_by_month(month)
 
     @log_execution
     def list_budgets(self) -> list[Budget]:
@@ -316,6 +321,7 @@ class BudgetService:
         return self.storage.categories.list_names()
 
     @log_execution
+    @validate_args(name=validate_category_name)
     def add_category(self, name: str) -> Category:
         """Register a new category if it does not already exist."""
         category = Category(name=name)
@@ -327,73 +333,71 @@ class BudgetService:
         self.storage.categories.add(category)
         return category
 
+    @validate_args(name=validate_category_name)
     def get_category_usage_count(self, name: str) -> int:
         """Return total number of transactions and recurring rules using a category."""
-        cleaned = validate_category_name(name)
-        if not self.storage.categories.exists(cleaned):
+        if not self.storage.categories.exists(name):
             raise NotFoundError(
-                f"존재하지 않는 카테고리입니다: {cleaned}",
+                f"존재하지 않는 카테고리입니다: {name}",
                 hint="'python -m budget_app category list'로 등록된 카테고리를 확인하세요.",
             )
-        tx_count = self.storage.transactions.count_by_category(cleaned)
-        rec_count = self.storage.recurring.count_by_category(cleaned)
+        tx_count = self.storage.transactions.count_by_category(name)
+        rec_count = self.storage.recurring.count_by_category(name)
         return tx_count + rec_count
 
     @log_execution
+    @validate_args(name=validate_category_name, replace_with=validate_category_name)
     def remove_category(
         self,
         name: str,
         replace_with: Optional[str] = None,
     ) -> tuple[str, int]:
         """Remove a category, migrating dependent records when replace_with is provided."""
-        cleaned = validate_category_name(name)
-        if not self.storage.categories.exists(cleaned):
+        if not self.storage.categories.exists(name):
             raise NotFoundError(
-                f"존재하지 않는 카테고리입니다: {cleaned}",
+                f"존재하지 않는 카테고리입니다: {name}",
                 hint="'python -m budget_app category list'로 등록된 카테고리를 확인하세요.",
             )
 
-        tx_count = self.storage.transactions.count_by_category(cleaned)
-        rec_count = self.storage.recurring.count_by_category(cleaned)
+        tx_count = self.storage.transactions.count_by_category(name)
+        rec_count = self.storage.recurring.count_by_category(name)
         total_in_use = tx_count + rec_count
 
         migrated_count = 0
         if total_in_use > 0:
             if replace_with is None:
                 raise ConflictError(
-                    f"카테고리 '{cleaned}'은(는) {total_in_use}건의 내역에서 사용 중이므로 삭제할 수 없습니다.",
+                    f"카테고리 '{name}'은(는) {total_in_use}건의 내역에서 사용 중이므로 삭제할 수 없습니다.",
                     hint=(
                         "--replace-with <대체카테고리> 옵션을 지정해 기존 내역을 이동한 후 삭제하세요."
                     ),
                 )
-            target = validate_category_name(replace_with)
-            if target == cleaned:
+            if replace_with == name:
                 raise ValidationError(
                     "대체 카테고리는 삭제할 카테고리와 달라야 합니다.",
                     hint="다른 등록된 카테고리를 --replace-with로 지정하세요.",
                 )
-            if not self.storage.categories.exists(target):
+            if not self.storage.categories.exists(replace_with):
                 raise NotFoundError(
-                    f"대체 카테고리가 존재하지 않습니다: {target}",
+                    f"대체 카테고리가 존재하지 않습니다: {replace_with}",
                     hint="'python -m budget_app category list'로 등록된 카테고리를 확인하세요.",
                 )
-            migrated_count += self.storage.transactions.replace_category(cleaned, target)
-            migrated_count += self.storage.recurring.replace_category(cleaned, target)
+            migrated_count += self.storage.transactions.replace_category(name, replace_with)
+            migrated_count += self.storage.recurring.replace_category(name, replace_with)
         elif replace_with is not None:
-            target = validate_category_name(replace_with)
-            if target == cleaned:
+            if replace_with == name:
                 raise ValidationError(
                     "대체 카테고리는 삭제할 카테고리와 달라야 합니다.",
                     hint="다른 등록된 카테고리를 지정하세요.",
                 )
-            if not self.storage.categories.exists(target):
+            if not self.storage.categories.exists(replace_with):
                 raise NotFoundError(
-                    f"대체 카테고리가 존재하지 않습니다: {target}",
+                    f"대체 카테고리가 존재하지 않습니다: {replace_with}",
                     hint="'python -m budget_app category list'로 등록된 카테고리를 확인하세요.",
                 )
 
-        self.storage.categories.remove(cleaned)
-        return cleaned, migrated_count
+        self.storage.categories.remove(name)
+        return name, migrated_count
 
     @log_execution
     @measure_time
@@ -487,6 +491,12 @@ class BudgetService:
 
     @log_execution
     @measure_time
+    @validate_args(
+        month=validate_month,
+        date_from=validate_date,
+        date_to=validate_date,
+    )
+    @validate_date_range("date_from", "date_to")
     def export_csv(
         self,
         out_path: Path | str,
@@ -505,15 +515,6 @@ class BudgetService:
             raise ValidationError(
                 "--month 조건과 --from/--to 조건은 동시에 사용할 수 없습니다.",
                 hint="--month만 지정하거나 --from/--to만 지정하세요.",
-            )
-
-        valid_month = validate_month(month) if month is not None else None
-        valid_from = validate_date(date_from) if date_from is not None else None
-        valid_to = validate_date(date_to) if date_to is not None else None
-        if valid_from is not None and valid_to is not None and valid_from > valid_to:
-            raise ValidationError(
-                f"시작일({valid_from})이 종료일({valid_to})보다 늦을 수 없습니다.",
-                hint="--from 날짜를 --to 날짜 이전 또는 같은 날짜로 지정하세요.",
             )
 
         target = Path(out_path)
@@ -537,9 +538,9 @@ class BudgetService:
 
                 stream = filter_transactions(
                     self.storage.transactions.iter_all(),
-                    month=valid_month,
-                    date_from=valid_from,
-                    date_to=valid_to,
+                    month=month,
+                    date_from=date_from,
+                    date_to=date_to,
                 )
                 for tx in stream:
                     writer.writerow(
@@ -580,6 +581,12 @@ class BudgetService:
         return self.storage.create_backup(out_dir=out_dir)
 
     @log_execution
+    @validate_args(
+        tx_type=validate_transaction_type,
+        day=validate_day_of_month,
+        amount=validate_positive_amount,
+        memo=normalize_optional_text,
+    )
     def add_recurring_rule(
         self,
         *,
@@ -613,27 +620,22 @@ class BudgetService:
         )
 
     @log_execution
+    @validate_args(rec_id=validate_rec_id)
     def remove_recurring_rule(self, rec_id: str) -> str:
         """Remove a recurring transaction rule by ID."""
-        cleaned = rec_id.strip()
-        if not cleaned:
-            raise ValidationError(
-                "삭제할 반복 내역 ID를 입력하세요.",
-                hint="예: python -m budget_app recurring remove --id REC-000001",
-            )
-        if not self.storage.recurring.remove(cleaned):
+        if not self.storage.recurring.remove(rec_id):
             raise NotFoundError(
-                f"존재하지 않는 반복 내역 ID입니다: {cleaned}",
+                f"존재하지 않는 반복 내역 ID입니다: {rec_id}",
                 hint="'python -m budget_app recurring list'로 등록된 ID를 확인하세요.",
             )
-        return cleaned
+        return rec_id
 
     @log_execution
     @measure_time
+    @validate_args(month=validate_month)
     def apply_recurring_rules(self, month: str) -> tuple[list[Transaction], int]:
         """Generate transactions for `month` from recurring rules not yet applied."""
-        valid_month = validate_month(month)
-        year_str, month_str = valid_month.split("-")
+        year_str, month_str = month.split("-")
         last_day = calendar.monthrange(int(year_str), int(month_str))[1]
 
         rules = list(self.storage.recurring.iter_all())
@@ -646,11 +648,11 @@ class BudgetService:
         skipped_already_applied = 0
 
         for rule in rules:
-            if valid_month in rule.applied_months:
+            if month in rule.applied_months:
                 skipped_already_applied += 1
                 continue
             day = min(rule.day, last_day)
-            tx_date = f"{valid_month}-{day:02d}"
+            tx_date = f"{month}-{day:02d}"
             next_seq += 1
             created.append(
                 Transaction(
@@ -666,5 +668,5 @@ class BudgetService:
             applied_rule_ids.add(rule.id)
 
         self.storage.transactions.append_batch_atomic(created)
-        self.storage.recurring.mark_applied(applied_rule_ids, valid_month)
+        self.storage.recurring.mark_applied(applied_rule_ids, month)
         return created, skipped_already_applied

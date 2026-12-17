@@ -1,4 +1,7 @@
-"""Domain and CLI exceptions carrying user-facing messages and hints."""
+"""Domain and CLI exceptions carrying user-facing messages, hints, and exit codes.
+
+Raised by models/storage/service; caught cleanly by @handle_cli_errors in decorators.py.
+"""
 
 from __future__ import annotations
 

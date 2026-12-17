@@ -1,4 +1,4 @@
-"""Data models and validation helpers for the budget book application."""
+"""Domain data models and field-level validators (called by storage/service; no I/O)."""
 
 from __future__ import annotations
 
@@ -111,6 +111,48 @@ def validate_positive_amount(value: Any, label: str = "금액") -> int:
 def validate_positive_int(value: Any, label: str = "값") -> int:
     """Validate a positive integer parameter such as --limit or --top."""
     return validate_positive_amount(value, label=label)
+
+
+def validate_limit_count(value: Any) -> int:
+    """Validate positive --limit integer parameter."""
+    return validate_positive_int(value, label="조회 건수(limit)")
+
+
+def validate_top_count(value: Any) -> int:
+    """Validate positive --top integer parameter."""
+    return validate_positive_int(value, label="TOP 건수(top)")
+
+
+def validate_budget_amount(value: Any) -> int:
+    """Validate positive monthly budget amount."""
+    return validate_positive_amount(value, label="예산 금액")
+
+
+def validate_tx_id(value: str) -> str:
+    """Validate and normalize a non-empty transaction ID."""
+    cleaned = str(value).strip()
+    if not cleaned:
+        raise ValidationError(
+            "거래 ID를 입력해야 합니다.",
+            hint="예: python -m budget_app list 명령으로 거래 ID(TX-000001)를 확인하세요.",
+        )
+    return cleaned
+
+
+def validate_rec_id(value: str) -> str:
+    """Validate and normalize a non-empty recurring rule ID."""
+    cleaned = str(value).strip()
+    if not cleaned:
+        raise ValidationError(
+            "반복 내역 ID를 입력해야 합니다.",
+            hint="예: python -m budget_app recurring list 명령으로 ID(REC-000001)를 확인하세요.",
+        )
+    return cleaned
+
+
+def normalize_optional_text(value: Any) -> str:
+    """Strip surrounding whitespace from optional string arguments."""
+    return str(value).strip()
 
 
 def validate_day_of_month(value: Any) -> int:

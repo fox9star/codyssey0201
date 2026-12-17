@@ -1,15 +1,19 @@
-"""Cross-cutting decorators for error handling, execution logging, and timing."""
+"""Cross-cutting decorators for CLI errors, input validation, logging, and timing.
+
+Used by cli.py (error boundary) and service.py (validation, logging, timing).
+"""
 
 from __future__ import annotations
 
 import functools
+import inspect
 import logging
 import os
 import sys
 import time
 from typing import Any, Callable, Optional, TypeVar
 
-from budget_app.exceptions import BudgetAppError
+from budget_app.exceptions import BudgetAppError, ValidationError
 
 F = TypeVar("F", bound=Callable[..., int])
 G = TypeVar("G", bound=Callable[..., Any])
@@ -154,3 +158,53 @@ def measure_time(func: G) -> G:
                 )
 
     return wrapper  # type: ignore[return-value]
+
+
+def validate_args(**field_validators: Callable[[Any], Any]) -> Callable[[G], G]:
+    """Validate and normalize named function parameters before method execution.
+
+    Parameters whose value is None are skipped so optional flags remain None.
+    """
+
+    def decorator(func: G) -> G:
+        sig = inspect.signature(func)
+
+        @functools.wraps(func)
+        def wrapper(*args: Any, **kwargs: Any) -> Any:
+            bound = sig.bind(*args, **kwargs)
+            bound.apply_defaults()
+            for param_name, validator in field_validators.items():
+                if param_name in bound.arguments and bound.arguments[param_name] is not None:
+                    bound.arguments[param_name] = validator(bound.arguments[param_name])
+            return func(*bound.args, **bound.kwargs)
+
+        return wrapper  # type: ignore[return-value]
+
+    return decorator
+
+
+def validate_date_range(
+    from_param: str = "date_from",
+    to_param: str = "date_to",
+) -> Callable[[G], G]:
+    """Verify that start date <= end date whenever both date arguments are provided."""
+
+    def decorator(func: G) -> G:
+        sig = inspect.signature(func)
+
+        @functools.wraps(func)
+        def wrapper(*args: Any, **kwargs: Any) -> Any:
+            bound = sig.bind(*args, **kwargs)
+            bound.apply_defaults()
+            date_from = bound.arguments.get(from_param)
+            date_to = bound.arguments.get(to_param)
+            if date_from is not None and date_to is not None and date_from > date_to:
+                raise ValidationError(
+                    f"시작일({date_from})이 종료일({date_to})보다 늦을 수 없습니다.",
+                    hint="--from 날짜를 --to 날짜 이전 또는 같은 날짜로 지정하세요.",
+                )
+            return func(*bound.args, **bound.kwargs)
+
+        return wrapper  # type: ignore[return-value]
+
+    return decorator

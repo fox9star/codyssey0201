@@ -1,4 +1,7 @@
-"""Streaming JSONL persistence layer and repository classes with atomic writes."""
+"""Streaming JSONL persistence layer and repository classes with atomic writes.
+
+Called by service.py; uses models.py for entity serialization and exceptions.py for I/O errors.
+"""
 
 from __future__ import annotations
 

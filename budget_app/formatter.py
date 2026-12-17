@@ -1,4 +1,7 @@
-"""Pure-stdlib Unicode-aware console table and report formatters."""
+"""Pure-stdlib Unicode-aware console table and report formatters.
+
+Called exclusively by cli.py to render models produced by service.py.
+"""
 
 from __future__ import annotations
 

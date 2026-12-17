@@ -13,9 +13,10 @@ import types
 import unittest
 
 from budget_app.cli import normalize_argv, run_cli
-from budget_app.decorators import handle_cli_errors
+from budget_app.decorators import handle_cli_errors, validate_args, validate_date_range
 from budget_app.exceptions import ConflictError, NotFoundError, StorageError, ValidationError
 from budget_app.formatter import display_width, format_transactions_table
+from budget_app.models import validate_date, validate_positive_amount
 from budget_app.service import BudgetService, filter_transactions
 from budget_app.storage import StorageManager, iter_jsonl
 
@@ -545,6 +546,31 @@ class CliAndDecoratorTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("[오류]", err_buf.getvalue())
         self.assertNotIn("Traceback", err_buf.getvalue())
+
+    def test_validation_decorators_normalize_and_guard_inputs(self) -> None:
+        @validate_args(
+            date_from=validate_date,
+            date_to=validate_date,
+            amount=validate_positive_amount,
+        )
+        @validate_date_range("date_from", "date_to")
+        def sample_op(
+            date_from: str | None = None,
+            date_to: str | None = None,
+            amount: int | None = None,
+        ) -> tuple[str | None, str | None, int | None]:
+            return (date_from, date_to, amount)
+
+        self.assertEqual(sample_op.__name__, "sample_op")
+        self.assertEqual(
+            sample_op(date_from=" 2024-01-01 ", date_to=" 2024-01-31 ", amount="15,000"),
+            ("2024-01-01", "2024-01-31", 15000),
+        )
+        self.assertEqual(sample_op(), (None, None, None))
+        with self.assertRaises(ValidationError):
+            sample_op(date_from="2024-02-01", date_to="2024-01-01")
+        with self.assertRaises(ValidationError):
+            sample_op(amount="0")
 
     def test_unicode_table_alignment_handles_korean_width(self) -> None:
         self.assertEqual(display_width("점심"), 4)
